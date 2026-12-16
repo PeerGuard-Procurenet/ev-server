@@ -1,8 +1,10 @@
-import { ConnectorType, CurrentType } from '../../types/ChargingStation';
+import { ConnectorType, CurrentType, Voltage } from '../../types/ChargingStation';
 import VirtualChargingStation, { VirtualChargingStationConfig } from './VirtualChargingStation';
 
 import { CentralSystemImplementation } from '../../types/configuration/CentralSystemConfiguration';
 import ChargingStationStorage from '../../storage/mongodb/ChargingStationStorage';
+import Company from '../../types/Company';
+import CompanyStorage from '../../storage/mongodb/CompanyStorage';
 import Configuration from '../../utils/Configuration';
 import Constants from '../../utils/Constants';
 import DatabaseUtils from '../../storage/mongodb/DatabaseUtils';
@@ -10,8 +12,11 @@ import Logging from '../../utils/Logging';
 import { OCPP201_URL_PATH } from '../../server/ocpp201/types/Ocpp201Types';
 import RegistrationTokenStorage from '../../storage/mongodb/RegistrationTokenStorage';
 import { ServerAction } from '../../types/Server';
+import Site from '../../types/Site';
+import SiteArea from '../../types/SiteArea';
 import SiteAreaStorage from '../../storage/mongodb/SiteAreaStorage';
-import Tenant from '../../types/Tenant';
+import SiteStorage from '../../storage/mongodb/SiteStorage';
+import Tenant, { TenantComponents } from '../../types/Tenant';
 import TenantStorage from '../../storage/mongodb/TenantStorage';
 import TransactionStorage from '../../storage/mongodb/TransactionStorage';
 import Utils from '../../utils/Utils';
@@ -19,6 +24,10 @@ import moment from 'moment';
 
 const MODULE_NAME = 'VirtualChargingStationManager';
 const DEFAULT_CHARGING_STATION_ID = 'VIRTUAL-PREPAID-01';
+// Created for the station when no Site Area is given (Organization component active)
+const DEFAULT_COMPANY_NAME = 'Virtual Test Company';
+const DEFAULT_SITE_NAME = 'Virtual Test Site';
+const DEFAULT_SITE_AREA_NAME = 'Virtual Test Site Area';
 
 // Runs the virtual charging station of the test tenant in the process that runs the OCPP servers (VIRTUAL_CHARGER_* settings).
 // The station connects to the OCPP 2.0.1 server over a real WebSocket: the server handles it like any other one.
@@ -45,7 +54,9 @@ export default class VirtualChargingStationManager {
       const config = VirtualChargingStationManager.buildConfig(`${baseURL}/${tenant.id}/${tokenID}/${chargingStationID}`, chargingStationID);
       const station = new VirtualChargingStation(config, {
         getInitialMeterWh: async (evseId) => VirtualChargingStationManager.getLastMeterWh(tenant, chargingStationID, evseId),
-        onBooted: async () => VirtualChargingStationManager.configureChargingStation(tenant, config),
+        // Never blocks the boot: the station stays online
+        onBooted: async () => VirtualChargingStationManager.configureChargingStation(tenant, config).catch((error: Error) =>
+          VirtualChargingStationManager.log(tenant, 'error', `Virtual charging station '${chargingStationID}' not configured: ${error.message}`)),
         log: (level, message) => VirtualChargingStationManager.log(tenant, level, message),
       });
       VirtualChargingStationManager.station = station;
@@ -119,7 +130,7 @@ export default class VirtualChargingStationManager {
     if (chargingStation?.tokenID && DatabaseUtils.isObjectID(chargingStation.tokenID)) {
       return chargingStation.tokenID;
     }
-    const siteAreaID = await VirtualChargingStationManager.getSiteAreaID(tenant);
+    const siteAreaID = await VirtualChargingStationManager.getSiteAreaID(tenant, null);
     return RegistrationTokenStorage.saveRegistrationToken(tenant, {
       description: `Virtual charging station '${chargingStationID}' (tests)`,
       expirationDate: moment().add(10, 'years').toDate(),
@@ -128,16 +139,69 @@ export default class VirtualChargingStationManager {
     });
   }
 
-  private static async getSiteAreaID(tenant: Tenant): Promise<string> {
+  // The Site Area of VIRTUAL_CHARGER_SITE_AREA_ID, else the one already assigned to the station (e.g. in the dashboard),
+  // else (Organization component active) the test Site Area, created with its Site and Company when it does not exist
+  private static async getSiteAreaID(tenant: Tenant, currentSiteAreaID: string | null): Promise<string> {
     const siteAreaID = process.env.VIRTUAL_CHARGER_SITE_AREA_ID;
     if (!siteAreaID) {
-      return null;
+      if (currentSiteAreaID) {
+        return currentSiteAreaID;
+      }
+      if (!Utils.isTenantComponentActive(tenant, TenantComponents.ORGANIZATION)) {
+        return null;
+      }
+      return VirtualChargingStationManager.getOrCreateDefaultSiteArea(tenant);
     }
     const siteArea = DatabaseUtils.isObjectID(siteAreaID) ? await SiteAreaStorage.getSiteArea(tenant, siteAreaID) : null;
     if (!siteArea) {
       throw new Error(`Site Area '${siteAreaID}' (VIRTUAL_CHARGER_SITE_AREA_ID) does not exist`);
     }
     return siteArea.id;
+  }
+
+  private static async getOrCreateDefaultSiteArea(tenant: Tenant): Promise<string> {
+    const existingSiteArea = (await SiteAreaStorage.getSiteAreas(tenant, { name: DEFAULT_SITE_AREA_NAME }, Constants.DB_PARAMS_SINGLE_RECORD)).result[0];
+    if (existingSiteArea) {
+      return existingSiteArea.id;
+    }
+    // Site of the Site Area
+    let siteID = (await SiteStorage.getSites(tenant, { name: DEFAULT_SITE_NAME }, Constants.DB_PARAMS_SINGLE_RECORD)).result[0]?.id;
+    if (!siteID) {
+      const companies = await CompanyStorage.getCompanies(tenant, { search: DEFAULT_COMPANY_NAME }, Constants.DB_PARAMS_MAX_LIMIT);
+      let companyID = companies.result.find((company) => company.name === DEFAULT_COMPANY_NAME)?.id;
+      if (!companyID) {
+        companyID = await CompanyStorage.saveCompany(tenant, {
+          name: DEFAULT_COMPANY_NAME,
+          issuer: true,
+          createdOn: new Date(),
+        } as Company, false);
+        VirtualChargingStationManager.log(tenant, 'info', `Company '${DEFAULT_COMPANY_NAME}' created for the virtual charging station`);
+      }
+      siteID = await SiteStorage.saveSite(tenant, {
+        name: DEFAULT_SITE_NAME,
+        issuer: true,
+        public: false,
+        companyID,
+        autoUserSiteAssignment: false,
+        createdOn: new Date(),
+      } as Site);
+      VirtualChargingStationManager.log(tenant, 'info', `Site '${DEFAULT_SITE_NAME}' created for the virtual charging station`);
+    }
+    const config = VirtualChargingStationManager.buildConfig(null, null);
+    const siteAreaID = await SiteAreaStorage.saveSiteArea(tenant, {
+      name: DEFAULT_SITE_AREA_NAME,
+      issuer: true,
+      siteID,
+      // Same checks as the real charging stations: the users must be assigned to the Site
+      accessControl: true,
+      smartCharging: false,
+      maximumPower: config.stationMaxPowerWatts,
+      voltage: Voltage.VOLTAGE_400,
+      numberOfPhases: 3,
+      createdOn: new Date(),
+    } as SiteArea);
+    VirtualChargingStationManager.log(tenant, 'info', `Site Area '${DEFAULT_SITE_AREA_NAME}' created for the virtual charging station`);
+    return siteAreaID;
   }
 
   // ------------------------------------------------------------------------
@@ -172,7 +236,7 @@ export default class VirtualChargingStationManager {
     if (connectorsChanged) {
       await ChargingStationStorage.saveChargingStationConnectors(tenant, chargingStation.id, chargingStation.connectors);
     }
-    const siteAreaID = await VirtualChargingStationManager.getSiteAreaID(tenant);
+    const siteAreaID = await VirtualChargingStationManager.getSiteAreaID(tenant, chargingStation.siteAreaID);
     const siteArea = siteAreaID && chargingStation.siteAreaID !== siteAreaID ?
       await SiteAreaStorage.getSiteArea(tenant, siteAreaID, { withSite: true }) : null;
     if (chargingStation.maximumPower !== config.stationMaxPowerWatts || siteArea) {
@@ -184,7 +248,7 @@ export default class VirtualChargingStationManager {
       }
       await ChargingStationStorage.saveChargingStation(tenant, chargingStation);
     }
-    if (!chargingStation.siteAreaID) {
+    if (!chargingStation.siteAreaID && Utils.isTenantComponentActive(tenant, TenantComponents.ORGANIZATION)) {
       VirtualChargingStationManager.log(tenant, 'warning',
         `Virtual charging station '${config.chargingStationID}' has no Site Area: set VIRTUAL_CHARGER_SITE_AREA_ID or assign it in the dashboard`);
     }
