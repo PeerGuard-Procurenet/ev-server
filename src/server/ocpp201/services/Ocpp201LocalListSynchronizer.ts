@@ -9,6 +9,7 @@ import Ocpp201Logger from '../Ocpp201Logger';
 import Ocpp201Mapper from '../mapping/Ocpp201Mapper';
 import { ServerAction } from '../../../types/Server';
 import TagStorage from '../../../storage/mongodb/TagStorage';
+import { isPrepaidTagID } from '../../../types/PrepaidPayment';
 import Tenant from '../../../types/Tenant';
 import { UserStatus } from '../../../types/User';
 import { createHash } from 'crypto';
@@ -59,7 +60,8 @@ export default class Ocpp201LocalListSynchronizer {
     }
     const tags = await TagStorage.getTags(tenant, { issuer: true, active: true, withUsersOnly: true, withUser: true }, Constants.DB_PARAMS_MAX_LIMIT);
     const tagIDs = Array.from(new Set(tags.result
-      .filter((tag) => tag.user?.status === UserStatus.ACTIVE && tag.id && tag.id.length <= ID_TOKEN_MAX_LENGTH)
+      // Tags of the prepaid sessions are only used by remote starts
+      .filter((tag) => tag.user?.status === UserStatus.ACTIVE && tag.id && tag.id.length <= ID_TOKEN_MAX_LENGTH && !isPrepaidTagID(tag.id))
       .map((tag) => tag.id))).sort();
     const hash = createHash('sha256').update(tagIDs.join('\n')).digest('hex');
     const localList = { version: await Ocpp201LocalListStorage.getVersion(tenant, hash), tagIDs };

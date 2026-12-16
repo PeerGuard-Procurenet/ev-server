@@ -10,5 +10,7 @@ declare module 'express' {
     tenant?: Tenant;
     ocpiEndpoint?: OCPIEndpoint;
     useragent?: Details;
+    // Raw body of the requests whose signature must be checked (e.g. payment webhooks)
+    rawBody?: Buffer;
   }
 }
