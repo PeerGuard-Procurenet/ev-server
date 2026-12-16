@@ -183,8 +183,8 @@ export default class Bootstrap {
       if (Bootstrap.JsonCentralSystemServer || Bootstrap.Ocpp201CentralSystemServer) {
         PrepaidPaymentMonitor.start();
       }
-      // Simulated charging station of the test tenant (VIRTUAL_CHARGER_ENABLED), connected to this process' OCPP 1.6 JSON server
-      if (Bootstrap.JsonCentralSystemServer) {
+      // Simulated charging station of the test tenant (VIRTUAL_CHARGER_ENABLED), connected to this process' OCPP 2.0.1 server
+      if (Bootstrap.Ocpp201CentralSystemServer) {
         await VirtualChargingStationManager.start();
       }
 
