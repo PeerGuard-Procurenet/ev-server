@@ -33,8 +33,12 @@ export default class UtilRouter {
     this.buildRouteBillingRefreshAccount();
     this.buildRouteBillingActivateAccount();
     // Prepaid Paystack customer journey (tenant-scoped, no JWT)
+    this.buildRoutePrepaidGetPricing();
     this.buildRoutePrepaidGetCharger();
     this.buildRoutePrepaidInitializePayment();
+    this.buildRoutePrepaidConfirmPayment();
+    this.buildRoutePrepaidChargingProgress();
+    this.buildRoutePrepaidReceipt();
     this.buildRoutePrepaidGetPayment();
     this.buildRoutePrepaidVerifyPayment();
     this.buildRoutePrepaidStartCharging();
@@ -118,6 +122,13 @@ export default class UtilRouter {
     });
   }
 
+  private buildRoutePrepaidGetPricing(): void {
+    this.router.get(`/${RESTServerRoute.REST_PREPAID_PRICING}`, (req: Request, res: Response, next: NextFunction) => {
+      void RouterUtils.handleRestServerAction(
+        PrepaidPaymentService.handleGetPricing.bind(this), ServerAction.PREPAID_PRICING_GET, req, res, next);
+    });
+  }
+
   private buildRoutePrepaidGetCharger(): void {
     this.router.get(`/${RESTServerRoute.REST_PREPAID_CHARGER}`, (req: Request, res: Response, next: NextFunction) => {
       void RouterUtils.handleRestServerAction(
@@ -129,6 +140,27 @@ export default class UtilRouter {
     this.router.post(`/${RESTServerRoute.REST_PREPAID_PAYMENT_INITIALIZE}`, (req: Request, res: Response, next: NextFunction) => {
       void RouterUtils.handleRestServerAction(
         PrepaidPaymentService.handleInitializePayment.bind(this), ServerAction.PREPAID_PAYMENT_INITIALIZE, req, res, next);
+    });
+  }
+
+  private buildRoutePrepaidConfirmPayment(): void {
+    this.router.get(`/${RESTServerRoute.REST_PREPAID_PAYMENT_CONFIRMATION}`, (req: Request, res: Response, next: NextFunction) => {
+      void RouterUtils.handleRestServerAction(
+        PrepaidPaymentService.handleConfirmPayment.bind(this), ServerAction.PREPAID_PAYMENT_CONFIRM, req, res, next);
+    });
+  }
+
+  private buildRoutePrepaidChargingProgress(): void {
+    this.router.get(`/${RESTServerRoute.REST_PREPAID_CHARGING_PROGRESS}`, (req: Request, res: Response, next: NextFunction) => {
+      void RouterUtils.handleRestServerAction(
+        PrepaidPaymentService.handleGetChargingProgress.bind(this), ServerAction.PREPAID_CHARGING_PROGRESS, req, res, next);
+    });
+  }
+
+  private buildRoutePrepaidReceipt(): void {
+    this.router.get(`/${RESTServerRoute.REST_PREPAID_RECEIPT}`, (req: Request, res: Response, next: NextFunction) => {
+      void RouterUtils.handleRestServerAction(
+        PrepaidPaymentService.handleGetReceipt.bind(this), ServerAction.PREPAID_RECEIPT, req, res, next);
     });
   }
 

@@ -38,11 +38,9 @@ export interface PaystackVerifyResult {
 export default class PaystackClient {
   private readonly axiosInstance: AxiosInstance;
   private readonly secretKey: string;
-  private readonly webhookSecret: string;
 
-  private constructor(tenant: Tenant, secretKey: string, webhookSecret: string) {
+  private constructor(tenant: Tenant, secretKey: string) {
     this.secretKey = secretKey;
-    this.webhookSecret = webhookSecret;
     this.axiosInstance = AxiosFactory.getAxiosInstance(tenant, {
       axiosConfig: {
         baseURL: PAYSTACK_API_BASE_URL,
@@ -64,7 +62,7 @@ export default class PaystackClient {
         message: 'PAYSTACK_SECRET_KEY is not configured',
       });
     }
-    return new PaystackClient(tenant, secretKey, process.env.PAYSTACK_WEBHOOK_SECRET || secretKey);
+    return new PaystackClient(tenant, secretKey);
   }
 
   public static getPublicKey(): string {
@@ -123,13 +121,15 @@ export default class PaystackClient {
     };
   }
 
-  public verifyWebhookSignature(rawBody: string, signatureHeader: string): boolean {
-    if (!signatureHeader) {
+  // Paystack signs the webhooks with the secret key (HMAC SHA512 of the raw body, in the 'x-paystack-signature' header).
+  // The raw body must be used: a parsed and serialized again body may differ from what has been signed.
+  public verifyWebhookSignature(rawBody: Buffer | string, signatureHeader: string): boolean {
+    if (!signatureHeader || !rawBody) {
       return false;
     }
-    const hash = crypto.createHmac('sha512', this.webhookSecret).update(rawBody).digest('hex');
+    const hash = crypto.createHmac('sha512', this.secretKey).update(rawBody).digest('hex');
     const expected = Buffer.from(hash);
-    const received = Buffer.from(signatureHeader);
+    const received = Buffer.from(signatureHeader.trim().toLowerCase());
     if (expected.length !== received.length) {
       return false;
     }

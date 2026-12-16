@@ -28,6 +28,7 @@ import ODataServiceConfiguration from './types/configuration/ODataServiceConfigu
 import OICPServer from './server/oicp/OICPServer';
 import OICPServiceConfiguration from './types/configuration/OICPServiceConfiguration';
 import Ocpp201Server from './server/ocpp201/Ocpp201Server';
+import PrepaidPaymentMonitor from './integration/payment/PrepaidPaymentMonitor';
 import PublicGatewayServer from './server/PublicGatewayServer';
 import RestServer from './server/rest/RestServer';
 import SchedulerConfiguration from './types/configuration/SchedulerConfiguration';
@@ -177,6 +178,10 @@ export default class Bootstrap {
       // -------------------------------------------------------------------------
       serverStarted = await Bootstrap.startServers();
       Bootstrap.startPublicGateway();
+      // Prepaid sessions are started and stopped remotely: checked by the process connected to the Charging Stations
+      if (Bootstrap.JsonCentralSystemServer || Bootstrap.Ocpp201CentralSystemServer) {
+        PrepaidPaymentMonitor.start();
+      }
 
       // -------------------------------------------------------------------------
       // Init the Scheduler

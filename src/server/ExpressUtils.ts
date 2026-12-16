@@ -26,7 +26,13 @@ export default class ExpressUtils {
     app.use(cors());
     // Body parser
     app.use(bodyParser.json({
-      limit: bodyLimit
+      limit: bodyLimit,
+      // Keep the raw body of the payment webhooks: their signature is computed on it
+      verify: (req: Request, res: Response, buffer: Buffer) => {
+        if (req.url?.includes('/paystack/webhook')) {
+          req.rawBody = buffer;
+        }
+      }
     }));
     app.use(bodyParser.urlencoded({
       extended: false,
