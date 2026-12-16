@@ -37,6 +37,7 @@ import SoapOCPPServer from './server/ocpp/soap/SoapOCPPServer';
 import StorageConfiguration from './types/configuration/StorageConfiguration';
 import TenantStorage from './storage/mongodb/TenantStorage';
 import Utils from './utils/Utils';
+import VirtualChargingStationManager from './integration/virtual-charger/VirtualChargingStationManager';
 import global from './types/GlobalType';
 
 const MODULE_NAME = 'Bootstrap';
@@ -181,6 +182,10 @@ export default class Bootstrap {
       // Prepaid sessions are started and stopped remotely: checked by the process connected to the Charging Stations
       if (Bootstrap.JsonCentralSystemServer || Bootstrap.Ocpp201CentralSystemServer) {
         PrepaidPaymentMonitor.start();
+      }
+      // Simulated charging station of the test tenant (VIRTUAL_CHARGER_ENABLED), connected to this process' OCPP 1.6 JSON server
+      if (Bootstrap.JsonCentralSystemServer) {
+        await VirtualChargingStationManager.start();
       }
 
       // -------------------------------------------------------------------------
