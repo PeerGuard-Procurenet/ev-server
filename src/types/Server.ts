@@ -491,6 +491,7 @@ export enum ServerAction {
   PREPAID_PAYMENT_STOP = 'PrepaidPaymentStop',
   PREPAID_PAYMENT_WEBHOOK = 'PrepaidPaymentWebhook',
   PREPAID_PAYMENT_MONITOR = 'PrepaidPaymentMonitor',
+  VIRTUAL_CHARGING_STATION = 'VirtualChargingStation',
   PREPAID_PRICING_GET = 'PrepaidPricingGet',
   PREPAID_PRICING_ADMIN_GET = 'PrepaidPricingAdminGet',
   PREPAID_PRICING_ADMIN_UPDATE = 'PrepaidPricingAdminUpdate',
