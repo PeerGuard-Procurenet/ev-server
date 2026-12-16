@@ -1,24 +1,33 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
-import VirtualChargingStation, { VirtualChargingStationConfig, VirtualOpenTransaction } from '../../src/integration/virtual-charger/VirtualChargingStation';
+import { Ocpp201IncomingAction, Ocpp201OutgoingAction } from '../../src/server/ocpp201/types/Ocpp201Types';
+import VirtualChargingStation, { VirtualChargingStationConfig } from '../../src/integration/virtual-charger/VirtualChargingStation';
 import WebSocket, { WebSocketServer } from 'ws';
+import { afterEach, describe, expect, it } from '@jest/globals';
 
 import { AddressInfo } from 'net';
+import Ocpp201SchemaValidator from '../../src/server/ocpp201/validator/Ocpp201SchemaValidator';
 
 type ResultHandler = (payload: unknown) => void;
+type Call = { action: string; payload: Record<string, any> };
 
-// A fake central system: answers the station's messages and sends it commands, over a real WebSocket
-class FakeCentralSystem {
-  public readonly calls: { action: string; payload: Record<string, any> }[] = [];
+const ID_TOKEN = { idToken: 'PEV12345678', type: 'Central' };
+
+// A fake OCPP 2.0.1 CSMS: answers the station's messages and sends it commands, over a real WebSocket.
+// Every message of the station is checked against the official OCPP 2.0.1 schemas used by the server.
+class FakeCsms {
+  public readonly calls: Call[] = [];
+  public readonly schemaErrors: string[] = [];
   public protocol: string;
   public url: string;
+  public connections = 0;
   public answers: Record<string, (payload: Record<string, any>) => Record<string, unknown>> = {
     BootNotification: () => ({ status: 'Accepted', currentTime: new Date().toISOString(), interval: 60 }),
-    StartTransaction: () => ({ transactionId: 77, idTagInfo: { status: 'Accepted' } }),
+    Heartbeat: () => ({ currentTime: new Date().toISOString() }),
+    TransactionEvent: (payload) => (payload.idToken ? { idTokenInfo: { status: 'Accepted' } } : {}),
   };
 
   private readonly server: WebSocketServer;
   private socket: WebSocket;
-  private readonly results = new Map<string, ResultHandler>();
+  private readonly results = new Map<string, { action: string; handler: ResultHandler }>();
   private counter = 0;
 
   public constructor() {
@@ -27,16 +36,26 @@ class FakeCentralSystem {
       this.socket = socket;
       this.protocol = socket.protocol;
       this.url = request.url;
+      this.connections++;
       socket.on('message', (data) => {
         const message = JSON.parse(data.toString()) as unknown[];
         if (message[0] === 2) {
           const action = message[2] as string;
           const payload = message[3] as Record<string, any>;
+          this.check(`${action} request`, () => {
+            expect((message[1] as string).length).toBeLessThanOrEqual(36);
+            Ocpp201SchemaValidator.getInstance().validateIncomingRequest(action as Ocpp201IncomingAction, payload);
+          });
           this.calls.push({ action, payload });
           const answer = this.answers[action] ? this.answers[action](payload) : {};
           socket.send(JSON.stringify([3, message[1], answer]));
         } else if (message[0] === 3 || message[0] === 4) {
-          this.results.get(message[1] as string)?.(message[0] === 3 ? message[2] : { error: message[2] });
+          const pending = this.results.get(message[1] as string);
+          if (pending && message[0] === 3) {
+            this.check(`${pending.action} response`, () => Ocpp201SchemaValidator.getInstance().validateIncomingResponse(
+              pending.action as Ocpp201OutgoingAction, message[2] as Record<string, unknown>));
+          }
+          pending?.handler(message[0] === 3 ? message[2] : { error: message[2] });
         }
       });
     });
@@ -47,9 +66,14 @@ class FakeCentralSystem {
   }
 
   public async command(action: string, payload: Record<string, unknown>): Promise<Record<string, any>> {
-    const id = `cs-${++this.counter}`;
+    const id = `csms-${++this.counter}`;
+    this.check(`${action} command`, () => {
+      if (Ocpp201SchemaValidator.getInstance().hasSchema(action, 'Request')) {
+        Ocpp201SchemaValidator.getInstance().validateOutgoingRequest(action as Ocpp201OutgoingAction, payload);
+      }
+    });
     return new Promise((resolve) => {
-      this.results.set(id, resolve);
+      this.results.set(id, { action, handler: resolve });
       this.socket.send(JSON.stringify([2, id, action, payload]));
     });
   }
@@ -58,7 +82,7 @@ class FakeCentralSystem {
     this.socket?.terminate();
   }
 
-  public async waitFor(predicate: (call: { action: string; payload: Record<string, any> }) => boolean, timeoutMillis = 8000): Promise<{ action: string; payload: Record<string, any> }> {
+  public async waitFor(predicate: (call: Call) => boolean, timeoutMillis = 8000): Promise<Call> {
     const start = Date.now();
     while (Date.now() - start < timeoutMillis) {
       const call = this.calls.find(predicate);
@@ -70,8 +94,12 @@ class FakeCentralSystem {
     throw new Error('Expected message not received');
   }
 
-  public statuses(connectorId: number): string[] {
-    return this.calls.filter((call) => call.action === 'StatusNotification' && call.payload.connectorId === connectorId).map((call) => call.payload.status as string);
+  public statuses(evseId: number): string[] {
+    return this.calls.filter((call) => call.action === 'StatusNotification' && call.payload.evseId === evseId).map((call) => call.payload.connectorStatus as string);
+  }
+
+  public transactionEvents(transactionId: string): Record<string, any>[] {
+    return this.calls.filter((call) => call.action === 'TransactionEvent' && call.payload.transactionInfo.transactionId === transactionId).map((call) => call.payload);
   }
 
   public async close(): Promise<void> {
@@ -80,17 +108,25 @@ class FakeCentralSystem {
     }
     await new Promise((resolve) => this.server.close(resolve));
   }
+
+  private check(what: string, validate: () => void): void {
+    try {
+      validate();
+    } catch (error) {
+      this.schemaErrors.push(`${what}: ${(error as Error).message}`);
+    }
+  }
 }
 
 const buildConfig = (port: number, fields: Partial<VirtualChargingStationConfig> = {}): VirtualChargingStationConfig => ({
-  url: `ws://127.0.0.1:${port}/OCPP16/TENANT/TOKEN/VIRTUAL-1`,
+  url: `ws://127.0.0.1:${port}/OCPP201/TENANT/TOKEN/VIRTUAL-1`,
   chargingStationID: 'VIRTUAL-1',
   vendor: 'Virtual',
   model: 'Prepaid Simulator',
   serialNumber: 'VIRTUAL-1',
   firmwareVersion: '1.0.0',
-  numberOfConnectors: 2,
-  connectorMaxPowerWatts: 80000,
+  numberOfEvses: 2,
+  evseMaxPowerWatts: 80000,
   stationMaxPowerWatts: 160000,
   voltage: 400,
   batteryCapacityWh: 60000,
@@ -99,139 +135,211 @@ const buildConfig = (port: number, fields: Partial<VirtualChargingStationConfig>
   meterValueIntervalSecs: 1,
   // 80 kW at 45x: 1 kWh per second
   speedFactor: 45,
-  replugDelaySecs: 1,
+  carLeaveDelaySecs: 0.5,
+  nextCarDelaySecs: 0.5,
+  commandDelayMillis: 100,
   reconnectDelaySecs: 1,
   requestTimeoutSecs: 5,
   ...fields,
 });
 
-let centralSystem: FakeCentralSystem;
+let csms: FakeCsms;
 let station: VirtualChargingStation;
 
-const startStation = async (fields: Partial<VirtualChargingStationConfig> = {}, openTransactions: VirtualOpenTransaction[] = [], initialMeterWh = 1000000) => {
-  centralSystem = new FakeCentralSystem();
-  station = new VirtualChargingStation(buildConfig(centralSystem.port, fields), {
+const startStation = async (fields: Partial<VirtualChargingStationConfig> = {}, initialMeterWh = 1000000) => {
+  csms = new FakeCsms();
+  station = new VirtualChargingStation(buildConfig(csms.port, fields), {
     getInitialMeterWh: async () => Promise.resolve(initialMeterWh),
-    getOpenTransactions: async () => Promise.resolve(openTransactions),
   });
   station.start();
-  await centralSystem.waitFor((call) => call.action === 'StatusNotification' && call.payload.connectorId === 2);
+  await csms.waitFor((call) => call.action === 'StatusNotification' && call.payload.evseId === 2);
+};
+
+const energyOf = (event: Record<string, any>): number =>
+  event.meterValue[0].sampledValue.find((value: Record<string, any>) => value.measurand === 'Energy.Active.Import.Register').value;
+
+const powerOf = (event: Record<string, any>): number =>
+  event.meterValue[0].sampledValue.find((value: Record<string, any>) => value.measurand === 'Power.Active.Import').value;
+
+const startTransaction = async (evseId: number, remoteStartId = 42): Promise<string> => {
+  const response = await csms.command('RequestStartTransaction', { idToken: ID_TOKEN, remoteStartId, evseId });
+  expect(response.status).toBe('Accepted');
+  const transactionId = response.transactionId as string;
+  await csms.waitFor((call) => call.action === 'TransactionEvent' && call.payload.eventType === 'Started' &&
+    call.payload.transactionInfo.transactionId === transactionId);
+  return transactionId;
 };
 
 afterEach(async () => {
   station?.stop();
-  await centralSystem?.close();
+  await csms?.close();
+  // Every message exchanged must be valid OCPP 2.0.1
+  expect(csms?.schemaErrors ?? []).toEqual([]);
 });
 
-describe('Virtual charging station', () => {
-  it('should boot like an OCPP 1.6 charging station with a car plugged into each gun', async () => {
+describe('Virtual OCPP 2.0.1 charging station', () => {
+  it('should boot like an OCPP 2.0.1 charging station with a car plugged into each gun', async () => {
     await startStation();
-    expect(centralSystem.protocol).toBe('ocpp1.6');
-    expect(centralSystem.url).toBe('/OCPP16/TENANT/TOKEN/VIRTUAL-1');
-    expect(centralSystem.calls[0]).toEqual({ action: 'BootNotification', payload: expect.objectContaining({ chargePointVendor: 'Virtual', chargePointModel: 'Prepaid Simulator' }) });
-    expect(centralSystem.statuses(0)).toEqual(['Available']);
-    expect(centralSystem.statuses(1)).toEqual(['Preparing']);
-    expect(centralSystem.statuses(2)).toEqual(['Preparing']);
+    expect(csms.protocol).toBe('ocpp2.0.1');
+    expect(csms.url).toBe('/OCPP201/TENANT/TOKEN/VIRTUAL-1');
+    const boot = await csms.waitFor((call) => call.action === 'BootNotification');
+    expect(boot.payload).toEqual({
+      reason: 'PowerUp',
+      chargingStation: { vendorName: 'Virtual', model: 'Prepaid Simulator', serialNumber: 'VIRTUAL-1', firmwareVersion: '1.0.0' },
+    });
+    // Occupied without a transaction: shown as Preparing by the platform
+    expect(csms.statuses(1)).toEqual(['Occupied']);
+    expect(csms.statuses(2)).toEqual(['Occupied']);
+    expect(csms.calls.find((call) => call.action === 'StatusNotification').payload.connectorId).toBe(1);
     expect(station.isBooted()).toBe(true);
   });
 
-  it('should run a whole remote session: start, meter values, remote stop, next car', async () => {
+  it('should run a full remote session: start with the remote start ID, meter values, stop, car leaving and next car', async () => {
     await startStation();
-    await expect(centralSystem.command('RemoteStartTransaction', { connectorId: 1, idTag: 'PEVABCD1234' })).resolves.toEqual({ status: 'Accepted' });
-    const start = await centralSystem.waitFor((call) => call.action === 'StartTransaction');
-    expect(start.payload).toMatchObject({ connectorId: 1, idTag: 'PEVABCD1234', meterStart: 1000000 });
-    await centralSystem.waitFor((call) => call.action === 'StatusNotification' && call.payload.status === 'Charging');
-    // Periodic meter values with energy, power, voltage, current and state of charge
-    const sample = await centralSystem.waitFor((call) => call.action === 'MeterValues' &&
-      call.payload.meterValue[0].sampledValue[0].context === 'Sample.Periodic' && Number(call.payload.meterValue[0].sampledValue[0].value) > 1000000);
-    expect(sample.payload.transactionId).toBe(77);
-    expect(sample.payload.meterValue[0].sampledValue.map((value) => value.measurand)).toEqual(
-      ['Energy.Active.Import.Register', 'Power.Active.Import', 'Voltage', 'Current.Import', 'SoC']);
-    expect(sample.payload.meterValue[0].sampledValue[1].value).toBe('80000');
-    // Busy gun
-    await expect(centralSystem.command('RemoteStartTransaction', { connectorId: 1, idTag: 'OTHER' })).resolves.toEqual({ status: 'Rejected' });
-    await expect(centralSystem.command('RemoteStopTransaction', { transactionId: 999 })).resolves.toEqual({ status: 'Rejected' });
-    await expect(centralSystem.command('RemoteStopTransaction', { transactionId: 77 })).resolves.toEqual({ status: 'Accepted' });
-    const stop = await centralSystem.waitFor((call) => call.action === 'StopTransaction');
-    expect(stop.payload).toMatchObject({ transactionId: 77, idTag: 'PEVABCD1234', reason: 'Remote' });
-    expect(stop.payload.meterStop).toBeGreaterThan(1000000);
-    expect(stop.payload.transactionData[0].sampledValue[0]).toMatchObject({ value: String(stop.payload.meterStop), context: 'Transaction.End' });
-    // The car leaves, the next one is plugged in
-    await centralSystem.waitFor((call) => call.action === 'StatusNotification' && call.payload.connectorId === 1 && call.payload.status === 'Preparing' &&
-      centralSystem.calls.indexOf(call) > centralSystem.calls.indexOf(stop));
-    expect(centralSystem.statuses(1)).toEqual(['Preparing', 'Charging', 'Finishing', 'Preparing']);
-  });
-
-  it('should share the station power between the guns', async () => {
-    await startStation({ connectorMaxPowerWatts: 120000, speedFactor: 1 });
-    centralSystem.answers.StartTransaction = (payload) => ({ transactionId: 100 + Number(payload.connectorId), idTagInfo: { status: 'Accepted' } });
-    await centralSystem.command('RemoteStartTransaction', { connectorId: 1, idTag: 'TAG1' });
-    await centralSystem.command('RemoteStartTransaction', { connectorId: 2, idTag: 'TAG2' });
-    await centralSystem.waitFor((call) => call.action === 'StartTransaction' && call.payload.connectorId === 2);
-    // A periodic sample sent once both guns charge
-    const bothCharging = (call: { action: string; payload: Record<string, any> }) => centralSystem.calls.some((other) =>
-      other.action === 'StartTransaction' && other.payload.connectorId === 2 && centralSystem.calls.indexOf(other) < centralSystem.calls.indexOf(call));
-    const powerOf = async (transactionId: number) => centralSystem.waitFor((call) => call.action === 'MeterValues' && call.payload.transactionId === transactionId &&
-      call.payload.meterValue[0].sampledValue[0].context === 'Sample.Periodic' && bothCharging(call));
-    expect((await powerOf(101)).payload.meterValue[0].sampledValue[1].value).toBe('80000');
-    expect((await powerOf(102)).payload.meterValue[0].sampledValue[1].value).toBe('80000');
-  });
-
-  it('should stop drawing power when the car is full', async () => {
-    // 2 kWh of room in the battery
-    await startStation({ batteryCapacityWh: 10000, initialStateOfChargePercent: 80 });
-    await centralSystem.command('RemoteStartTransaction', { connectorId: 1, idTag: 'TAG1' });
-    await centralSystem.waitFor((call) => call.action === 'StatusNotification' && call.payload.status === 'SuspendedEV');
-    const full = await centralSystem.waitFor((call) => call.action === 'MeterValues' && call.payload.meterValue[0].sampledValue[4].value === '100');
-    expect(Number(full.payload.meterValue[0].sampledValue[0].value)).toBe(1002000);
-    expect(full.payload.meterValue[0].sampledValue[1].value).toBe('0');
-  });
-
-  it('should end the session when the server refuses the tag', async () => {
-    await startStation();
-    centralSystem.answers.StartTransaction = () => ({ transactionId: 78, idTagInfo: { status: 'Invalid' } });
-    await centralSystem.command('RemoteStartTransaction', { connectorId: 2, idTag: 'UNKNOWN' });
-    const stop = await centralSystem.waitFor((call) => call.action === 'StopTransaction');
-    expect(stop.payload).toMatchObject({ transactionId: 78, reason: 'DeAuthorized' });
-  });
-
-  it('should end the transactions left open by a restart', async () => {
-    await startStation({}, [{ connectorId: 1, transactionId: 55, tagID: 'PEVOLD00001', meterStopWh: 1003500 }]);
-    const stop = centralSystem.calls.find((call) => call.action === 'StopTransaction');
-    expect(stop.payload).toMatchObject({ transactionId: 55, idTag: 'PEVOLD00001', meterStop: 1003500, reason: 'Reboot' });
-    // Before the guns are announced
-    expect(centralSystem.calls.indexOf(stop)).toBeLessThan(centralSystem.calls.findIndex((call) => call.action === 'StatusNotification'));
-    // The meter carries on from there
-    await centralSystem.command('RemoteStartTransaction', { connectorId: 1, idTag: 'TAG1' });
-    expect((await centralSystem.waitFor((call) => call.action === 'StartTransaction')).payload.meterStart).toBe(1003500);
-  });
-
-  it('should answer the other commands of the server', async () => {
-    await startStation();
-    await expect(centralSystem.command('GetConfiguration', { key: ['HeartbeatInterval', 'Unknown'] })).resolves.toEqual({
-      configurationKey: [{ key: 'HeartbeatInterval', readonly: false, value: '60' }], unknownKey: ['Unknown'],
+    const transactionId = await startTransaction(1, 4242);
+    const started = csms.transactionEvents(transactionId)[0];
+    expect(started).toMatchObject({
+      eventType: 'Started', triggerReason: 'RemoteStart', seqNo: 0,
+      transactionInfo: { transactionId, remoteStartId: 4242, chargingState: 'Charging' },
+      idToken: ID_TOKEN, evse: { id: 1, connectorId: 1 },
     });
-    await expect(centralSystem.command('ChangeConfiguration', { key: 'MeterValueSampleInterval', value: '5' })).resolves.toEqual({ status: 'Accepted' });
-    await expect(centralSystem.command('ChangeConfiguration', { key: 'NumberOfConnectors', value: '5' })).resolves.toEqual({ status: 'Rejected' });
-    await expect(centralSystem.command('ChangeAvailability', { connectorId: 2, type: 'Inoperative' })).resolves.toEqual({ status: 'Accepted' });
-    await centralSystem.waitFor((call) => call.action === 'StatusNotification' && call.payload.connectorId === 2 && call.payload.status === 'Unavailable');
-    await expect(centralSystem.command('RemoteStartTransaction', { connectorId: 2, idTag: 'TAG2' })).resolves.toEqual({ status: 'Rejected' });
-    await expect(centralSystem.command('ChangeAvailability', { connectorId: 2, type: 'Operative' })).resolves.toEqual({ status: 'Accepted' });
-    await expect(centralSystem.command('UnlockConnector', { connectorId: 1 })).resolves.toEqual({ status: 'Unlocked' });
-    await expect(centralSystem.command('ClearCache', {})).resolves.toEqual({ status: 'Accepted' });
-    await expect(centralSystem.command('TriggerMessage', { requestedMessage: 'Heartbeat' })).resolves.toEqual({ status: 'Accepted' });
-    await centralSystem.waitFor((call) => call.action === 'Heartbeat');
-    await expect(centralSystem.command('Foo', {})).resolves.toEqual({ error: 'NotImplemented' });
+    expect(started.meterValue[0].sampledValue[0]).toMatchObject({ context: 'Transaction.Begin', value: 1000000 });
+    // Energy delivered: about 1 kWh per second
+    await csms.waitFor((call) => call.action === 'TransactionEvent' && call.payload.eventType === 'Updated' &&
+      call.payload.transactionInfo.transactionId === transactionId && energyOf(call.payload) >= 1002000);
+    const stopResponse = await csms.command('RequestStopTransaction', { transactionId });
+    expect(stopResponse.status).toBe('Accepted');
+    const ended = (await csms.waitFor((call) => call.action === 'TransactionEvent' && call.payload.eventType === 'Ended')).payload;
+    expect(ended).toMatchObject({
+      triggerReason: 'RemoteStop', transactionInfo: { transactionId, stoppedReason: 'Remote', chargingState: 'EVConnected' },
+    });
+    expect(ended.meterValue[0].sampledValue[0].context).toBe('Transaction.End');
+    // Sequence numbers increase without gaps
+    const events = csms.transactionEvents(transactionId);
+    expect(events.map((event) => event.seqNo)).toEqual(events.map((_event, index) => index));
+    // Meter never goes down
+    const energies = events.map(energyOf);
+    expect(energies).toEqual([...energies].sort((a, b) => a - b));
+    // The car leaves, the next car is plugged in
+    await csms.waitFor((call) => call.action === 'StatusNotification' && call.payload.evseId === 1 && call.payload.connectorStatus === 'Available');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(csms.statuses(1)).toEqual(['Occupied', 'Available', 'Occupied']);
+    // Stopping an ended transaction is refused
+    expect((await csms.command('RequestStopTransaction', { transactionId })).status).toBe('Rejected');
   });
 
-  it('should reconnect and boot again when the connection drops', async () => {
+  it('should share the station power between the guns that charge', async () => {
+    await startStation({ stationMaxPowerWatts: 100000 });
+    const transaction1 = await startTransaction(1, 1);
+    const transaction2 = await startTransaction(2, 2);
+    const updated = async (transactionId: string) => (await csms.waitFor((call) => call.action === 'TransactionEvent' &&
+      call.payload.eventType === 'Updated' && call.payload.transactionInfo.transactionId === transactionId)).payload;
+    expect(powerOf(await updated(transaction1))).toBe(50000);
+    expect(powerOf(await updated(transaction2))).toBe(50000);
+    // Refused: both guns are in use
+    expect((await csms.command('RequestStartTransaction', { idToken: ID_TOKEN, remoteStartId: 3 })).status).toBe('Rejected');
+  });
+
+  it('should suspend the session when the car is full (SuspendedEV)', async () => {
+    // 2 kWh to charge
+    await startStation({ batteryCapacityWh: 2500, initialStateOfChargePercent: 20 });
+    const transactionId = await startTransaction(1);
+    const suspended = (await csms.waitFor((call) => call.action === 'TransactionEvent' &&
+      call.payload.transactionInfo.chargingState === 'SuspendedEV')).payload;
+    expect(suspended).toMatchObject({ eventType: 'Updated', triggerReason: 'ChargingStateChanged', transactionInfo: { transactionId } });
+    expect(powerOf(suspended)).toBe(0);
+    expect(energyOf(suspended)).toBe(1002000);
+    // The session stays open until it is stopped
+    expect(station.getEvses()[0].transaction?.transactionId).toBe(transactionId);
+  });
+
+  it('should end the session at once when the CSMS refuses the ID Token', async () => {
     await startStation();
-    centralSystem.dropConnection();
-    const bootCount = () => centralSystem.calls.filter((call) => call.action === 'BootNotification').length;
-    const start = Date.now();
-    while (bootCount() < 2 && Date.now() - start < 8000) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    expect(bootCount()).toBe(2);
+    csms.answers.TransactionEvent = (payload) => (payload.idToken ? { idTokenInfo: { status: 'Invalid' } } : {});
+    const response = await csms.command('RequestStartTransaction', { idToken: ID_TOKEN, remoteStartId: 7, evseId: 1 });
+    const ended = (await csms.waitFor((call) => call.action === 'TransactionEvent' && call.payload.eventType === 'Ended')).payload;
+    expect(ended).toMatchObject({
+      triggerReason: 'Deauthorized', transactionInfo: { transactionId: response.transactionId, stoppedReason: 'DeAuthorized' },
+    });
+  });
+
+  it('should answer GetTransactionStatus: the sessions of a previous run are not ongoing anymore', async () => {
+    await startStation();
+    expect(await csms.command('GetTransactionStatus', {})).toEqual({ messagesInQueue: false });
+    expect(await csms.command('GetTransactionStatus', { transactionId: 'lost-in-restart' })).toEqual({ ongoingIndicator: false, messagesInQueue: false });
+    const transactionId = await startTransaction(1);
+    expect(await csms.command('GetTransactionStatus', { transactionId })).toEqual({ ongoingIndicator: true, messagesInQueue: false });
+  });
+
+  it('should expose a device model and accept the Local Authorization List', async () => {
+    await startStation();
+    const variables = await csms.command('GetVariables', { getVariableData: [
+      { component: { name: 'DeviceDataCtrlr' }, variable: { name: 'ItemsPerMessage', instance: 'GetVariables' } },
+      { component: { name: 'OCPPCommCtrlr' }, variable: { name: 'HeartbeatInterval' } },
+      { component: { name: 'OCPPCommCtrlr' }, variable: { name: 'Unknown' } },
+      { component: { name: 'UnknownCtrlr' }, variable: { name: 'Enabled' } },
+    ] });
+    expect(variables.getVariableResult.map((result: Record<string, unknown>) => [result.attributeStatus, result.attributeValue ?? null])).toEqual([
+      ['Accepted', '50'], ['Accepted', '60'], ['UnknownVariable', null], ['UnknownComponent', null],
+    ]);
+    // As done by the server after the boot
+    const set = await csms.command('SetVariables', { setVariableData: [
+      { component: { name: 'LocalAuthListCtrlr' }, variable: { name: 'Enabled' }, attributeValue: 'true' },
+      { component: { name: 'AuthCtrlr' }, variable: { name: 'LocalAuthorizeOffline' }, attributeValue: 'true' },
+      { component: { name: 'LocalAuthListCtrlr' }, variable: { name: 'Entries' }, attributeValue: '5' },
+    ] });
+    expect(set.setVariableResult.map((result: Record<string, unknown>) => result.attributeStatus)).toEqual(['Accepted', 'Accepted', 'Rejected']);
+    expect((await csms.command('GetLocalListVersion', {})).versionNumber).toBe(0);
+    expect((await csms.command('SendLocalList', { versionNumber: 3, updateType: 'Full', localAuthorizationList: [
+      { idToken: { idToken: 'TAG1', type: 'ISO14443' }, idTokenInfo: { status: 'Accepted' } },
+    ] })).status).toBe('Accepted');
+    expect((await csms.command('GetLocalListVersion', {})).versionNumber).toBe(3);
+    expect(station.getLocalList()).toEqual({ versionNumber: 3, idTokens: ['TAG1'] });
+  });
+
+  it('should answer the other commands like a real charging station', async () => {
+    await startStation();
+    const transactionId = await startTransaction(1);
+    expect((await csms.command('UnlockConnector', { evseId: 1, connectorId: 1 })).status).toBe('OngoingAuthorizedTransaction');
+    expect((await csms.command('UnlockConnector', { evseId: 2, connectorId: 1 })).status).toBe('Unlocked');
+    expect((await csms.command('UnlockConnector', { evseId: 9, connectorId: 1 })).status).toBe('UnknownConnector');
+    // Gun 2 out of service, then back
+    expect((await csms.command('ChangeAvailability', { operationalStatus: 'Inoperative', evse: { id: 2 } })).status).toBe('Accepted');
+    await csms.waitFor((call) => call.action === 'StatusNotification' && call.payload.evseId === 2 && call.payload.connectorStatus === 'Unavailable');
+    expect((await csms.command('RequestStartTransaction', { idToken: ID_TOKEN, remoteStartId: 5, evseId: 2 })).status).toBe('Rejected');
+    expect((await csms.command('ChangeAvailability', { operationalStatus: 'Operative', evse: { id: 2 } })).status).toBe('Accepted');
+    // Gun 1 has a session: applied at its end
+    expect((await csms.command('ChangeAvailability', { operationalStatus: 'Inoperative', evse: { id: 1 } })).status).toBe('Scheduled');
+    expect((await csms.command('ChangeAvailability', { operationalStatus: 'Operative', evse: { id: 1 } })).status).toBe('Accepted');
+    // Triggered messages
+    expect((await csms.command('TriggerMessage', { requestedMessage: 'MeterValues', evse: { id: 1 } })).status).toBe('Accepted');
+    await csms.waitFor((call) => call.action === 'MeterValues' && call.payload.evseId === 1);
+    expect((await csms.command('TriggerMessage', { requestedMessage: 'BootNotification' })).status).toBe('Rejected');
+    expect((await csms.command('ClearCache', {})).status).toBe('Accepted');
+    expect((await csms.command('DataTransfer', { vendorId: 'Other' })).status).toBe('UnknownVendorId');
+    expect(await csms.command('CostUpdated', { totalCost: 1, transactionId })).toEqual({ error: 'NotImplemented' });
+    // Reset when idle: scheduled until the session ends, then reboot
+    expect((await csms.command('Reset', { type: 'OnIdle' })).status).toBe('Scheduled');
+    expect((await csms.command('RequestStopTransaction', { transactionId })).status).toBe('Accepted');
+    await csms.waitFor((call) => call.action === 'BootNotification' && call.payload.reason === 'ScheduledReset');
+    expect(csms.connections).toBe(2);
+  });
+
+  it('should end the sessions on an immediate reset and boot again', async () => {
+    await startStation();
+    const transactionId = await startTransaction(1);
+    expect((await csms.command('Reset', { type: 'Immediate' })).status).toBe('Accepted');
+    const ended = (await csms.waitFor((call) => call.action === 'TransactionEvent' && call.payload.eventType === 'Ended')).payload;
+    expect(ended).toMatchObject({ triggerReason: 'ResetCommand', transactionInfo: { transactionId, stoppedReason: 'ImmediateReset' } });
+    await csms.waitFor((call) => call.action === 'BootNotification' && call.payload.reason === 'RemoteReset');
+  });
+
+  it('should reconnect and boot again when the connection is lost, keeping its meters', async () => {
+    await startStation({}, 5000);
+    csms.dropConnection();
+    await csms.waitFor((call) => call.action === 'BootNotification' && csms.connections === 2, 5000);
+    await csms.waitFor(() => csms.statuses(2).length === 2);
+    const transactionId = await startTransaction(1);
+    expect(energyOf(csms.transactionEvents(transactionId)[0])).toBe(5000);
   });
 });
